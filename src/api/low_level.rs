@@ -8,6 +8,7 @@ pub mod syllabus;
 use anyhow::Context as _;
 use rand::Rng as _;
 use scraper::Html;
+use serde_json::Value;
 use std::str::FromStr as _;
 
 use crate::multipart;
@@ -70,14 +71,7 @@ impl LowLevelClient {
         );
 
         let rbody = res.text().await?;
-
-        #[derive(serde::Deserialize)]
-        struct ResData {
-            token: String,
-        }
-        let data: ResData = serde_json::from_str(&rbody).context("fail to parse response")?;
-
-        Ok(data.token)
+        parse_oauth_token(&rbody)
     }
 
     /// 利用 [`convert_uri`] 将 uri 自动补全，然后发送请求.
@@ -116,6 +110,73 @@ impl LowLevelClient {
     }
 }
 
+fn parse_oauth_token(rbody: &str) -> anyhow::Result<String> {
+    let value: Value = serde_json::from_str(rbody).context("fail to parse response json")?;
+
+    let token = value
+        .get("token")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .get("data")
+                .and_then(|data| data.get("token"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| value.get("data").and_then(Value::as_str));
+
+    if let Some(token) = token {
+        anyhow::ensure!(!token.is_empty(), "oauth login returned an empty token");
+        return Ok(token.to_owned());
+    }
+
+    let detail = oauth_error_detail(&value).unwrap_or_else(|| truncate_for_error(rbody));
+    anyhow::bail!("oauth login response missing token: {detail}");
+}
+
+fn oauth_error_detail(value: &Value) -> Option<String> {
+    for path in [
+        &["msg"][..],
+        &["message"][..],
+        &["error"][..],
+        &["errmsg"][..],
+        &["errors", "msg"][..],
+        &["errors", "message"][..],
+    ] {
+        if let Some(detail) = lookup_json_string(value, path) {
+            return Some(detail.to_owned());
+        }
+    }
+
+    value
+        .get("errors")
+        .and_then(Value::as_object)
+        .and_then(|errors| {
+            errors.values().find_map(|entry| match entry {
+                Value::String(s) => Some(s.clone()),
+                Value::Array(items) => items.iter().find_map(Value::as_str).map(str::to_owned),
+                _ => None,
+            })
+        })
+}
+
+fn lookup_json_string<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
+    let mut current = value;
+    for segment in path {
+        current = current.get(*segment)?;
+    }
+    current.as_str()
+}
+
+fn truncate_for_error(body: &str) -> String {
+    const MAX_LEN: usize = 160;
+    if body.chars().count() <= MAX_LEN {
+        return body.to_owned();
+    }
+
+    let truncated = body.chars().take(MAX_LEN).collect::<String>();
+    format!("{truncated}...")
+}
+
 /// 将 uri 转换为完整的 url。协议默认为 `https`，域名默认为 `course.pku.edu.cn`。
 pub fn convert_uri(uri: &str) -> anyhow::Result<String> {
     let uri = http::Uri::from_str(uri).context("parse uri string")?;
@@ -142,6 +203,26 @@ pub fn convert_uri(uri: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_parser_accepts_top_level_token() {
+        let token = parse_oauth_token(r#"{"token":"abc"}"#).unwrap();
+        assert_eq!(token, "abc");
+    }
+
+    #[test]
+    fn oauth_parser_accepts_nested_token() {
+        let token = parse_oauth_token(r#"{"success":true,"data":{"token":"abc"}}"#).unwrap();
+        assert_eq!(token, "abc");
+    }
+
+    #[test]
+    fn oauth_parser_surfaces_server_message() {
+        let err = parse_oauth_token(r#"{"success":false,"errors":{"msg":"Need captcha"}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Need captcha"));
+    }
 
     #[test]
     fn test_convert_uri() {
